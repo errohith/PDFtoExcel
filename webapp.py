@@ -24,10 +24,12 @@ from fastapi import FastAPI, File, HTTPException, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, StreamingResponse
 
 from core import Result, process_file, write_batch_report
+from validate import Validation, pair_files, validate, write_validation_report
 
 JOBS_DIR = os.environ.get("ROLL_JOBS_DIR", os.path.join(os.path.dirname(os.path.abspath(__file__)), "web_jobs"))
 MAX_BYTES = 60 * 1024 * 1024
 PREVIEW_ROWS = 15
+DIFF_ROWS = 1000          # differences shown in the page per pair; all are in Validation_Report.xlsx
 
 app = FastAPI(title="Electoral Roll PDF to Excel")
 
@@ -95,6 +97,58 @@ def convert(files: list[UploadFile] = File(...)):
     return {"job": job, "results": results}
 
 
+@app.post("/api/validate")
+def validate_api(files: list[UploadFile] = File(...)):
+    """QA: upload PDFs and Excel files together; they are paired by file name and compared."""
+    job = uuid.uuid4().hex
+    jdir = os.path.join(JOBS_DIR, job)
+    src = os.path.join(jdir, "src")
+    os.makedirs(src)
+    used, pdfs, xls, rejected = set(), [], [], []
+    for up in files:
+        fname = up.filename or "upload"
+        ext = os.path.splitext(fname)[1].lower()
+        data = up.file.read(MAX_BYTES + 1)
+        if len(data) > MAX_BYTES:
+            rejected.append((fname, "File larger than 60 MB"))
+            continue
+        if ext == ".pdf" and data.startswith(b"%PDF"):
+            kind = pdfs
+        elif ext in (".xlsx", ".xlsm") and data.startswith(b"PK"):
+            kind = xls
+        else:
+            rejected.append((fname, "Not a PDF or .xlsx file (old .xls files must be saved as .xlsx)"))
+            continue
+        path = os.path.join(src, _safe_name(fname, used) + ext)
+        with open(path, "wb") as f:
+            f.write(data)
+        kind.append((path, os.path.basename(fname)))
+    orig = dict(pdfs + xls)
+    pairs, lone_pdf, lone_xl = pair_files([p for p, _ in pdfs], [p for p, _ in xls])
+    results = []
+    for p, x in pairs:
+        v = validate(p, x, os.path.splitext(orig[x])[0])
+        v.pdf, v.excel = orig[p], orig[x]
+        results.append(v)
+    for p in lone_pdf:
+        results.append(Validation(name=os.path.splitext(orig[p])[0], pdf=orig[p], excel="",
+                                  error="No Excel file with a matching name was uploaded"))
+    for x in lone_xl:
+        results.append(Validation(name=os.path.splitext(orig[x])[0], pdf="", excel=orig[x],
+                                  error="No PDF with a matching name was uploaded"))
+    for fname, err in rejected:
+        results.append(Validation(name=os.path.splitext(fname)[0], pdf="", excel=fname, error=err))
+    write_validation_report(os.path.join(jdir, "Validation_Report.xlsx"), results)
+    shutil.rmtree(src, ignore_errors=True)  # do not keep uploaded voter files on disk
+    out = []
+    for v in results:
+        d = v.to_dict()
+        d["diff_total"] = len(v.diffs)
+        d["diffs"] = v.diffs[:DIFF_ROWS]
+        out.append(d)
+    return {"job": job, "results": out}
+
+
 @app.get("/api/download/{job}/all.zip")
 def download_zip(job: str):
     jdir = _job_dir(job)
@@ -130,7 +184,7 @@ PAGE = r"""<!doctype html>
 --accent:#5b9bd5;--accent2:#7ab0e0;--ok:#75e0a7;--okbg:#0b3a24;--warn:#fec84b;--warnbg:#3d2a07;--bad:#fda29b;--badbg:#45130f;--shadow:none}}
 *{box-sizing:border-box}
 body{margin:0;font:15px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;background:var(--bg);color:var(--ink)}
-main{max-width:960px;margin:0 auto;padding:48px 24px 80px}
+main{max-width:1200px;margin:0 auto;padding:48px 24px 80px}
 header{margin-bottom:28px}
 h1{font-size:26px;line-height:1.2;margin:0 0 8px;letter-spacing:-.01em}
 .sub{color:var(--mute);margin:0;max-width:680px}
@@ -169,7 +223,7 @@ h1{font-size:26px;line-height:1.2;margin:0 0 8px;letter-spacing:-.01em}
 .stat.match b{color:var(--ok)}.stat.nomatch b{color:var(--bad)}
 .dls{display:flex;gap:8px;flex-wrap:wrap}
 ul.issues{margin:12px 0 0;padding:10px 14px 10px 30px;background:var(--warnbg);color:var(--warn);border-radius:8px;font-size:13px}
-.tblwrap{margin-top:16px;border:1px solid var(--line);border-radius:10px;overflow:auto;max-height:420px}
+.tblwrap{margin-top:16px;border:1px solid var(--line);border-radius:10px;overflow:auto;max-height:560px}
 .tbltitle{font-size:13px;color:var(--mute);margin-top:16px}
 table{border-collapse:collapse;width:100%;font-size:13px}
 th,td{padding:8px 12px;text-align:left;white-space:nowrap;border-bottom:1px solid var(--line)}
@@ -177,13 +231,48 @@ th{position:sticky;top:0;background:var(--accent);color:#fff;font-weight:600}
 tr:nth-child(even) td{background:var(--soft)}tr:last-child td{border-bottom:0}
 td.c{text-align:center}th.c{text-align:center}
 .hide{display:none!important}
+.tabs{display:flex;gap:4px;margin-bottom:20px;border-bottom:1px solid var(--line)}
+.tab{all:unset;cursor:pointer;padding:10px 18px;font-weight:600;color:var(--mute);border-bottom:2px solid transparent;margin-bottom:-1px}
+.tab:hover{color:var(--ink)}.tab[aria-selected=true]{color:var(--accent);border-bottom-color:var(--accent)}
+.tab:focus-visible{outline:2px solid var(--accent);outline-offset:-2px;border-radius:6px 6px 0 0}
+.tabdesc{color:var(--mute);margin:0 0 16px;font-size:14px}
+.PASS{background:var(--okbg);color:var(--ok)}.FAIL,.ERROR{background:var(--badbg);color:var(--bad)}
+.kind{font-size:11px;font-weight:700;padding:1px 6px;border-radius:4px;background:var(--soft);border:1px solid var(--line);color:var(--mute)}
+.qasum{margin-top:28px;padding:0;overflow:hidden}
+.qasum .bar{display:flex;align-items:center;gap:12px;flex-wrap:wrap;padding:16px 20px;border-bottom:1px solid var(--line)}
+.qasum .bar .txt{margin-right:auto}
+.qasum table th{position:static}
+td.n,th.n{text-align:right;font-variant-numeric:tabular-nums}
+td.bad{color:var(--bad);font-weight:600}
+table.diffs td.t div:first-of-type{font-weight:600;margin-top:4px}
+table.diffs td.w{white-space:normal;min-width:420px;line-height:1.45}
+table.diffs td.v{white-space:normal;min-width:110px;max-width:200px;word-break:break-word}
+table.diffs td.t{white-space:normal;min-width:130px}
+.fix{margin-top:6px;padding:6px 10px;border-left:3px solid var(--accent);background:var(--soft);border-radius:4px}
+.qasum table{font-size:12.5px}.qasum th{white-space:normal;vertical-align:bottom}
+.qasum th,.qasum td{padding:8px 9px}
+table.diffs td{vertical-align:top}
+.sev{display:inline-block;font-size:11px;font-weight:700;padding:1px 6px;border-radius:4px;margin-right:4px}
+.sev.Error{background:var(--badbg);color:var(--bad)}.sev.Warning{background:var(--warnbg);color:var(--warn)}
+.mute{color:var(--mute)}
+td.xv{background:color-mix(in srgb,var(--bad) 10%,transparent)!important}
+.filter{display:flex;gap:8px;align-items:center;margin-top:16px;font-size:13px;color:var(--mute)}
+.filter select{font:inherit;padding:4px 8px;border-radius:8px;border:1px solid var(--line);background:var(--card);color:var(--ink)}
+ul.warns{margin:12px 0 0;padding:10px 14px 10px 30px;background:var(--soft);border:1px solid var(--line);color:var(--mute);border-radius:8px;font-size:13px}
 footer{color:var(--mute);font-size:12px;margin-top:36px;text-align:center}
 </style></head><body><main>
 <header>
 <h1>Electoral Roll PDF → Excel</h1>
-<p class="sub">Reads the PDF's own text layer, then checks the totals against the PDF's summary page. Each file is marked <b>OK</b> or <b>NEEDS REVIEW</b>.</p>
+<p class="sub">Convert roll PDFs to Excel, or check an existing Excel file against its PDF.</p>
 </header>
 
+<nav class="tabs" role="tablist">
+  <button class="tab" role="tab" id="tb-convert" aria-controls="t-convert" aria-selected="true">Convert</button>
+  <button class="tab" role="tab" id="tb-validate" aria-controls="t-validate" aria-selected="false">Validate (QA)</button>
+</nav>
+
+<div id="t-convert" role="tabpanel" aria-labelledby="tb-convert">
+<p class="tabdesc">Reads the PDF's own text layer, then checks the totals against the PDF's summary page. Each file is marked <b>OK</b> or <b>NEEDS REVIEW</b>.</p>
 <section class="panel">
   <div id="drop" class="drop" tabindex="0" role="button" aria-label="Choose PDF files">
     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5"/><path d="M12 17v-6"/><path d="m9 13 3-3 3 3"/></svg>
@@ -194,6 +283,7 @@ footer{color:var(--mute);font-size:12px;margin-top:36px;text-align:center}
   <div id="chips" class="chips hide"></div>
   <div class="actions">
     <button id="go" class="btn" disabled>Convert to Excel</button>
+    <button id="clear" class="btn ghost" disabled title="Remove all files and results">Clear</button>
     <span id="note" class="note">No files selected</span>
   </div>
 </section>
@@ -204,16 +294,42 @@ footer{color:var(--mute);font-size:12px;margin-top:36px;text-align:center}
   <a class="btn ghost" id="rep">Batch report (.xlsx)</a>
 </section>
 <div id="out"></div>
+</div>
 
-<footer>Files are processed on this computer. Uploaded PDFs are deleted after processing.</footer>
+<div id="t-validate" class="hide" role="tabpanel" aria-labelledby="tb-validate">
+<p class="tabdesc">Upload a PDF and its Excel file, including Excel files typed by hand. The PDF is the reference.
+Rows are matched by Voter ID, and every field, missing or extra voter, deleted voter and total is checked.
+To check several files at once, give each Excel file a name that contains its PDF's name, e.g. <i>SP30051.pdf</i> + <i>SP30051_manual.xlsx</i>.</p>
+<section class="panel">
+  <div id="vdrop" class="drop" tabindex="0" role="button" aria-label="Choose PDF and Excel files">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M9 11l3 3 8-8"/><path d="M20 12v7a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h9"/></svg>
+    <div class="big"><span>Choose PDF + Excel files</span> or drag them here</div>
+    <div class="hint">.pdf and .xlsx files, any number of pairs. Column names such as EPIC No, Elector Name, Father/Husband Name and Sex are recognised.</div>
+  </div>
+  <input id="vinp" type="file" accept=".pdf,.xlsx,.xlsm,application/pdf,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" multiple hidden>
+  <div id="vchips" class="chips hide"></div>
+  <div class="actions">
+    <button id="vgo" class="btn" disabled>Validate</button>
+    <button id="vclear" class="btn ghost" disabled title="Remove all files and results">Clear</button>
+    <span id="vnote" class="note">No files selected</span>
+  </div>
+</section>
+<section id="vsum" class="panel qasum hide">
+  <div class="bar"><span id="vsumtxt" class="txt"></span><a class="btn ghost" id="vrep">Validation report (.xlsx)</a></div>
+  <div style="overflow:auto"><table id="vtable"></table></div>
+</section>
+<div id="vout"></div>
+</div>
+
+<footer>Files are processed on this computer. Uploaded files are deleted after processing.</footer>
 </main><script>
-const $=s=>document.querySelector(s),inp=$('#inp'),drop=$('#drop'),go=$('#go');let files=[];
+const $=s=>document.querySelector(s),inp=$('#inp'),drop=$('#drop'),go=$('#go');let files=[],busy=false;
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const size=b=>b>1048576?(b/1048576).toFixed(1)+' MB':Math.max(1,Math.round(b/1024))+' KB';
 function render(){
   const c=$('#chips');c.classList.toggle('hide',!files.length);
   c.innerHTML=files.map((f,i)=>`<span class="chip">${esc(f.name)} <small>${size(f.size)}</small><button title="Remove" data-i="${i}">✕</button></span>`).join('');
-  go.disabled=!files.length;$('#note').textContent=files.length?files.length+' file(s) ready':'No files selected';
+  go.disabled=busy||!files.length;$('#clear').disabled=busy||!(files.length||$('#out').innerHTML);$('#note').textContent=files.length?files.length+' file(s) ready':'No files selected';
 }
 function add(fl){const seen=new Set(files.map(f=>f.name+f.size));for(const f of fl)if(/\.pdf$/i.test(f.name)&&!seen.has(f.name+f.size))files.push(f);render()}
 $('#chips').onclick=e=>{const i=e.target.dataset.i;if(i!==undefined){files.splice(+i,1);render()}};
@@ -225,7 +341,7 @@ drop.addEventListener('drop',ev=>add(ev.dataTransfer.files));
 const net=n=>n?n.join(' / '):'?';
 const CENTER=new Set(['S.No','H.No.','Gender','Age']);
 go.onclick=async()=>{
-  go.disabled=true;go.innerHTML='<span class="spin"></span>Processing '+files.length+' file(s)…';
+  busy=true;render();go.innerHTML='<span class="spin"></span>Processing '+files.length+' file(s)…';
   $('#out').innerHTML='';$('#summary').classList.add('hide');
   const fd=new FormData();files.forEach(f=>fd.append('files',f));
   try{
@@ -247,8 +363,89 @@ go.onclick=async()=>{
       ${xl?`<div class="dls"><a class="btn" href="${base+encodeURIComponent(xl)}">Download ${esc(xl)}</a></div>`:''}
       ${iss.length?`<ul class="issues">${iss.map(i=>`<li>${esc(i)}</li>`).join('')}</ul>`:''}${pv}</section>`}).join('');
   }catch(e){$('#out').innerHTML=`<section class="panel result"><span class="badge FAILED">Error</span> ${esc(e.message)}</section>`}
-  go.textContent='Convert to Excel';go.disabled=!files.length;
+  go.textContent='Convert to Excel';busy=false;render();
 };
+$('#clear').onclick=()=>{files=[];inp.value='';$('#out').innerHTML='';$('#summary').classList.add('hide');render()};
+
+// ---------- tabs
+const TABS=['convert','validate'];
+function show(t){if(!TABS.includes(t))t='convert';for(const x of TABS){$('#t-'+x).classList.toggle('hide',x!==t);$('#tb-'+x).setAttribute('aria-selected',x===t)}
+  if(location.hash!=='#'+t)history.replaceState(null,'','#'+t)}
+TABS.forEach(t=>$('#tb-'+t).onclick=()=>show(t));show(location.hash.slice(1));
+
+// ---------- validate
+const vinp=$('#vinp'),vdrop=$('#vdrop'),vgo=$('#vgo');let vfiles=[],vbusy=false;
+const kindOf=f=>/\.pdf$/i.test(f.name)?'PDF':/\.xlsx?m?$/i.test(f.name)?'XLSX':'';
+function vrender(){
+  const c=$('#vchips');c.classList.toggle('hide',!vfiles.length);
+  c.innerHTML=vfiles.map((f,i)=>`<span class="chip"><span class="kind">${kindOf(f)}</span>${esc(f.name)} <small>${size(f.size)}</small><button title="Remove" data-i="${i}">✕</button></span>`).join('');
+  const np=vfiles.filter(f=>kindOf(f)==='PDF').length,nx=vfiles.length-np;
+  vgo.disabled=vbusy||!(np&&nx);$('#vclear').disabled=vbusy||!(vfiles.length||$('#vout').innerHTML);
+  $('#vnote').textContent=!vfiles.length?'No files selected':`${np} PDF, ${nx} Excel`+(!(np&&nx)?' · add at least one of each':'');
+}
+function vadd(fl){const seen=new Set(vfiles.map(f=>f.name+f.size));for(const f of fl)if(kindOf(f)&&!seen.has(f.name+f.size))vfiles.push(f);vrender()}
+$('#vchips').onclick=e=>{const i=e.target.dataset.i;if(i!==undefined){vfiles.splice(+i,1);vrender()}};
+vdrop.onclick=()=>vinp.click();vdrop.onkeydown=e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();vinp.click()}};
+vinp.onchange=()=>{vadd(vinp.files);vinp.value=''};
+['dragenter','dragover'].forEach(e=>vdrop.addEventListener(e,ev=>{ev.preventDefault();vdrop.classList.add('over')}));
+['dragleave','drop'].forEach(e=>vdrop.addEventListener(e,ev=>{ev.preventDefault();vdrop.classList.remove('over')}));
+vdrop.addEventListener('drop',ev=>vadd(ev.dataTransfer.files));
+const nett=n=>n?n.map(x=>x??'?').join(' / '):'?';
+const SUMCOLS=[['Excel file','excel'],['PDF file','pdf'],['Status','status'],['PDF voters','pdf_voters','n'],['Excel rows','excel_rows','n'],
+  ['Exact rows','exact','n'],['Field mismatches','field_mismatches','n'],['Missing','missing','n'],['Extra','extra','n'],['Duplicates','duplicates','n'],['Errors','errors','n'],['Warnings','row_warnings','n'],['Accuracy','accuracy','n']];
+const DIFFCOLS=[['Excel row','excel_row','n'],['Issue','type','t'],['PDF serial / page','pdf_serial','n'],['Excel value','excel_value','v'],['PDF value','pdf_value','v'],['What is wrong · how to fix','details','w']];
+function cell(r,c){
+  if(c[1]==='type')return `<span class="sev ${r.severity}">${r.severity}</span><div>${esc(r.type)}</div>${r.field?`<div class="mute">${esc(r.field)}</div>`:''}`;
+  if(c[1]==='details')return `${esc(r.details)}<div class="fix"><b>Fix:</b> ${esc(r.fix)}</div>`;
+  if(c[1]==='excel_row')return r.excel_row?esc(r.excel_row):'<span class="mute">—</span>';
+  if(c[1]==='pdf_serial')return r.pdf_serial?`${esc(r.pdf_serial)}${r.pdf_page?' / p.'+esc(r.pdf_page):''}`:'';
+  return esc(r[c[1]]);
+}
+function diffTable(d){if(!d.length)return '<p class="meta" style="padding:12px">Nothing to show for this filter.</p>';
+  return `<table class="diffs"><thead><tr>${DIFFCOLS.map(c=>`<th class="${c[2]||''}">${c[0]}</th>`).join('')}</tr></thead><tbody>${d.map(r=>
+  `<tr class="${esc(r.type.split(' ')[0])}">${DIFFCOLS.map(c=>`<td class="${c[2]||''}${c[1]==='excel_value'&&r.type==='Field mismatch'?' xv':''}">${cell(r,c)}</td>`).join('')}</tr>`).join('')}</tbody></table>`}
+let vres=[];
+vgo.onclick=async()=>{
+  vbusy=true;vrender();vgo.innerHTML='<span class="spin"></span>Validating…';
+  $('#vout').innerHTML='';$('#vsum').classList.add('hide');
+  const fd=new FormData();vfiles.forEach(f=>fd.append('files',f));
+  try{
+    const r=await fetch('/api/validate',{method:'POST',body:fd});if(!r.ok)throw new Error(await r.text());
+    const {job,results}=await r.json();vres=results;
+    const ok=results.filter(x=>x.status==='PASS').length;
+    $('#vsumtxt').innerHTML=`<b>${ok} of ${results.length}</b> file(s) PASS`;
+    $('#vrep').href='/api/download/'+job+'/Validation_Report.xlsx';
+    $('#vtable').innerHTML=`<thead><tr>${SUMCOLS.map(c=>`<th class="${c[2]||''}">${c[0]}</th>`).join('')}</tr></thead><tbody>${results.map((x,i)=>`<tr>${SUMCOLS.map(c=>{
+      const v=x[c[1]];if(c[1]==='status')return `<td><span class="badge ${v}">${v}</span></td>`;
+      if(c[1]==='excel')return `<td>${x.status==='ERROR'?esc(v||'—'):`<a href="#vr${i}">${esc(v)}</a>`}</td>`;
+      if(x.status==='ERROR'&&c[2])return '<td class="n">—</td>';
+      const bad=['field_mismatches','missing','extra','duplicates','errors'].includes(c[1])&&v>0;
+      return `<td class="${c[2]||''}${bad?' bad':''}">${c[1]==='accuracy'?v.toFixed(2)+'%':esc(v||(c[2]?0:'—'))}</td>`}).join('')}</tr>`).join('')}</tbody>`;
+    $('#vsum').classList.remove('hide');
+    $('#vout').innerHTML=results.map((x,i)=>{
+      const meta=[x.state,x.ac&&'AC '+x.ac,x.part&&'Part '+x.part,x.sheet&&'sheet “'+x.sheet+'”'].filter(Boolean).map(esc).join(' · ');
+      if(x.status==='ERROR')return `<section class="panel result" id="vr${i}"><div class="rhead"><span class="rname">${esc(x.excel||x.pdf)}</span><span class="badge ERROR">ERROR</span></div><ul class="issues"><li>${esc(x.error)}</li></ul></section>`;
+      const types=[...new Set(x.diffs.map(d=>d.type))],tmatch=nett(x.pdf_net)===nett(x.excel_net);
+      return `<section class="panel result" id="vr${i}"><div class="rhead"><span class="rname">${esc(x.excel)}</span><span class="badge ${x.status}">${x.status}</span></div>
+      <div class="meta">vs ${esc(x.pdf)}${meta?' · '+meta:''}</div>
+      <div class="stats"><div class="stat"><b>${x.accuracy.toFixed(2)}%</b><span>Rows exactly right</span></div>
+      <div class="stat ${x.field_mismatches?'nomatch':''}"><b>${x.field_mismatches}</b><span>Field mismatches</span></div>
+      <div class="stat ${x.missing?'nomatch':''}"><b>${x.missing}</b><span>Missing in Excel</span></div>
+      <div class="stat ${x.extra?'nomatch':''}"><b>${x.extra}</b><span>Extra in Excel</span></div>
+      <div class="stat ${x.errors?'nomatch':'match'}"><b>${x.errors}</b><span>Errors (cause FAIL)</span></div>
+      <div class="stat"><b>${x.row_warnings}</b><span>Warnings (S.No / order)</span></div>
+      <div class="stat ${tmatch?'match':'nomatch'}"><b>${nett(x.excel_net)}</b><span>Excel M / F / O / Total</span></div>
+      <div class="stat"><b>${nett(x.pdf_net)}</b><span>PDF M / F / O / Total</span></div></div>
+      ${x.warnings.length?`<ul class="warns">${x.warnings.map(w=>`<li>${esc(w)}</li>`).join('')}</ul>`:''}
+      ${x.diffs.length?`<div class="filter"><label for="vf${i}">Show</label><select id="vf${i}" data-i="${i}"><option value="">All issues (${x.diff_total})</option><option value="@Error">Errors only (${x.errors})</option><option value="@Warning">Warnings only (${x.row_warnings})</option>${types.map(t=>`<option value="${esc(t)}">${esc(t)} (${x.diffs.filter(d=>d.type===t).length})</option>`).join('')}</select>
+        ${x.diff_total>x.diffs.length?`<span>Showing the first ${x.diffs.length}; the report has all ${x.diff_total}.</span>`:''}</div>
+        <div class="tblwrap" id="vd${i}">${diffTable(x.diffs)}</div>`:'<p class="meta" style="margin-top:12px">No differences. Every PDF voter is in the Excel file with the same details, and there are no extra rows.</p>'}</section>`}).join('');
+  }catch(e){$('#vout').innerHTML=`<section class="panel result"><span class="badge ERROR">Error</span> ${esc(e.message)}</section>`}
+  vgo.textContent='Validate';vbusy=false;vrender();
+};
+$('#vclear').onclick=()=>{vfiles=[];vres=[];vinp.value='';$('#vout').innerHTML='';$('#vsum').classList.add('hide');$('#vtable').innerHTML='';vrender()};
+$('#vout').addEventListener('change',e=>{const i=e.target.dataset.i;if(i===undefined)return;const t=e.target.value;
+  $('#vd'+i).innerHTML=diffTable(vres[i].diffs.filter(d=>!t||(t[0]==='@'?d.severity===t.slice(1):d.type===t)))});
 </script></body></html>"""
 
 

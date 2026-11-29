@@ -116,19 +116,28 @@ def write_excel(path, live):
 
 
 # ----------------------------------------------------------------- single file
+def extract(pdf_path: str) -> dict:
+    """Parse one PDF with the reference extractor. Raises ValueError for unsupported PDFs."""
+    with pdfplumber.open(pdf_path) as pdf:
+        meta = read_metadata(pdf)
+        try:
+            layout = er.detect_layout(pdf)
+        except SystemExit as e:          # reference code signals unsupported PDFs this way
+            raise ValueError(str(e)) from None
+        recs = er.parse_layout_a(pdf) if layout == "A" else er.parse_layout_b(pdf)
+        expected = er.read_net_summary(pdf)
+    live, deleted, corr, got, issues = er.build(recs, expected)
+    return dict(meta=meta, layout=layout, recs=recs, expected=expected, live=live,
+                deleted=deleted, corr=corr, got=got, issues=issues)
+
+
 def process_file(pdf_path: str, out_dir: str, out_name: str | None = None) -> Result:
     """Run the full pipeline on one PDF. Never raises; failures come back as status FAILED."""
     res = Result(file=pdf_path)
     try:
-        with pdfplumber.open(pdf_path) as pdf:
-            meta = read_metadata(pdf)
-            try:
-                layout = er.detect_layout(pdf)
-            except SystemExit as e:          # reference code signals unsupported PDFs this way
-                raise ValueError(str(e)) from None
-            recs = er.parse_layout_a(pdf) if layout == "A" else er.parse_layout_b(pdf)
-            expected = er.read_net_summary(pdf)
-        live, deleted, corr, got, issues = er.build(recs, expected)
+        x = extract(pdf_path)
+        meta, layout, recs, expected = x["meta"], x["layout"], x["recs"], x["expected"]
+        live, deleted, corr, got, issues = x["live"], x["deleted"], x["corr"], x["got"], x["issues"]
 
         os.makedirs(out_dir, exist_ok=True)
         base = out_name or res.name
