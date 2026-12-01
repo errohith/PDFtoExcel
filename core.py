@@ -147,7 +147,7 @@ def process_file(pdf_path: str, out_dir: str, out_name: str | None = None) -> Re
         with open(jpath, "w", encoding="utf-8") as f:
             json.dump({"layout": layout, "metadata": meta, "expected_net": expected,
                        "extracted_net": got, "issues": issues, "corrected_serials": sorted(corr),
-                       "deleted_voters": [{**d, "reason": er.STATUS.get(d["status"], d["status"])}
+                       "deleted_voters": [{**d, "reason": er.delete_reason(d)}
                                           for d in sorted(deleted, key=lambda d: d["serial"])],
                        "records": recs},
                       f, indent=1, ensure_ascii=False)

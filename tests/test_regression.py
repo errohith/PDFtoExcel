@@ -117,3 +117,18 @@ def test_bad_input_does_not_crash(tmp_path):
     bad.write_bytes(b"not a pdf")
     r = process_file(str(bad), str(tmp_path))
     assert r.status == "FAILED" and r.error
+
+
+def test_deleted_stamp_without_deletion_list():
+    """Cards stamped DELETED are excluded even when the PDF has no matching deletion-list entry."""
+    import pdfplumber
+    import extract_roll as er
+    with pdfplumber.open(_pdf("SP30051")) as pdf:
+        recs, expected = er.parse_layout_b(pdf), er.read_net_summary(pdf)
+    no_list = [r for r in recs if r["section"] != "Deletions"]
+    live, deleted, _, got, issues = er.build(no_list, expected)
+    assert 171 in {d["serial"] for d in deleted} and 171 not in {r["serial"] for r in live}
+    assert len(deleted) == 14 and got == expected == [199, 183, 0, 382] and not issues
+    assert all(er.delete_reason(d) == "Card stamped DELETED" for d in deleted)
+    stamped = next(r for r in recs if r["serial"] == 171 and r["section"] == "Main Roll")
+    assert stamped["name"] == "CHANDRAIAH PITTA" and stamped["rel_name"] == "LACCHUMAIAH"   # stamp letters not mixed in

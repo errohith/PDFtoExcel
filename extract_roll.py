@@ -39,6 +39,32 @@ def lines_of(words, tol=3.5):
     return [sorted(l, key=lambda w: w["x0"]) for l in out]
 
 
+def is_stamp_char(o):
+    """Overlay "DELETED" stamp letters: very large or rotated (diagonal) characters."""
+    if o.get("object_type") != "char":
+        return False
+    m = o.get("matrix") or (1, 0, 0, 1, 0, 0)
+    return o.get("size", 0) > 15 or abs(m[1]) > 0.05 or abs(m[2]) > 0.05
+
+
+def stamp_text(chars, x0, x1, top, bottom):
+    """Letters of an overlay stamp falling inside a card's box, left to right."""
+    bc = sorted([c for c in chars if x0 <= c["x0"] < x1 and top <= c["top"] <= bottom], key=lambda c: c["x0"])
+    return "".join(c["text"] for c in bc).strip()
+
+
+def is_deleted_stamp(s):
+    """Tolerant match: the stamp may be clipped or partly hidden behind card text."""
+    s = re.sub(r"[^A-Z]", "", (s or "").upper())
+    return "DELET" in s or ("DEL" in s and len(s) >= 4) or (s.count("E") >= 2 and "D" in s and "L" in s)
+
+
+def delete_reason(r):
+    if r.get("delete_reason"):
+        return r["delete_reason"]
+    return STATUS.get(r.get("status", ""), r.get("status", "")) or "Listed in the deletion list"
+
+
 def detect_layout(pdf):
     text = "\n".join((p.extract_text() or "") for p in pdf.pages[:4])
     if len(text.strip()) < 200:
@@ -55,7 +81,8 @@ def parse_layout_a(pdf):
     cols = [(0, 195), (195, 385), (385, 600)]
     recs, section, supp = [], "Main Roll", ""
     for pno, page in enumerate(pdf.pages, 1):
-        words = page.extract_words()
+        big = [c for c in page.chars if is_stamp_char(c) and c["text"].strip()]
+        words = page.filter(lambda o: not is_stamp_char(o)).extract_words()
         markers = []
         for l in lines_of(words):
             t = " ".join(w["text"] for w in l)
@@ -129,7 +156,8 @@ def parse_layout_a(pdf):
                     elif state == "rel": rel += ts
                     elif state == "house": house.append(s)
                 recs.append(dict(page=pno, top=card_top, col=ci, section=sec, supplement=supp,
-                                 status=status, marked=marked, stamp="", serial=int(serial),
+                                 status=status, marked=marked,
+                                 stamp=stamp_text(big, x0, x1, card_top - 2, a["top"] + 12), serial=int(serial),
                                  voter_id=vid, name=" ".join(name), rel_type=rtype,
                                  rel_name=" ".join(rel), house=" ".join(h for h in house if h),
                                  age=age, sex=sex, part_section="", complete=bool(age and sex)))
@@ -142,8 +170,8 @@ def parse_layout_b(pdf):
     cols = [(0, 195), (195, 382), (382, 600)]
     markers, cards = [], []
     for pno, page in enumerate(pdf.pages, 1):
-        big = [c for c in page.chars if c["size"] > 15 and c["text"].strip()]          # DELETED stamp
-        clean = page.filter(lambda o: not (o.get("object_type") == "char" and o.get("size", 0) > 15))
+        big = [c for c in page.chars if is_stamp_char(c) and c["text"].strip()]        # DELETED stamp
+        clean = page.filter(lambda o: not is_stamp_char(o))
         words = [w for w in clean.extract_words() if 35 < w["top"] < 800]
         for l in lines_of(words):
             t = " ".join(w["text"] for w in l)
@@ -182,9 +210,7 @@ def parse_layout_b(pdf):
                     m = re.search(r"Age:\s*(\d+)", s); cur["age"] = m.group(1) if m else ""
                     m = re.search(r"Sex:\s*(.+)$", s); cur["sex"] = m.group(1).strip() if m else ""
                     cur["state"] = "done"
-                    bc = sorted([c for c in big if x0 <= c["x0"] < x1 and cur["top"] - 2 <= c["top"] <= l[0]["top"] + 5],
-                                key=lambda c: c["x0"])
-                    cur["stamp"] = "".join(c["text"] for c in bc)
+                    cur["stamp"] = stamp_text(big, x0, x1, cur["top"] - 2, l[0]["top"] + 12)
                     continue
                 if cur["state"] == "name": cur["name"] += ts
                 elif cur["state"] == "rel": cur["rel"] += ts
@@ -229,6 +255,13 @@ def build(recs, expected_net):
     deleted = {r["serial"]: r for r in recs if r["section"] == "Deletions"}
     corr = {r["serial"]: r for r in recs if r["section"] == "Corrections"}
     base = sorted([r for r in recs if r["section"] in ("Main Roll", "Additions")], key=lambda r: r["serial"])
+    listed = set(deleted)
+    # A card stamped "DELETED" is a deleted voter even when the PDF has no matching deletion-list entry.
+    stamped_only = []
+    for r in base:
+        if is_deleted_stamp(r["stamp"]) and r["serial"] not in deleted:
+            deleted[r["serial"]] = dict(r, delete_reason="Card stamped DELETED")
+            stamped_only.append(r["serial"])
     live = []
     for r in base:
         if r["serial"] in deleted:
@@ -253,12 +286,12 @@ def build(recs, expected_net):
         if not ID_STRICT.fullmatch(r["voter_id"]): bad.append("voter_id format")
         if bad:
             issues.append(f"Serial {r['serial']} ({r['section']}): check {', '.join(bad)}")
-    for s, r in deleted.items():
+    for s in listed:
         if s not in {b["serial"] for b in base}:
             issues.append(f"Deleted serial {s} not found in roll")
-    stamped = {r["serial"] for r in recs if r["stamp"]}
-    if stamped and stamped != set(deleted):
-        issues.append(f"DELETED stamps {sorted(stamped)} != deletion list {sorted(deleted)}")
+    stamped = {r["serial"] for r in base if is_deleted_stamp(r["stamp"])}
+    if stamped and listed and listed - stamped:
+        issues.append(f"In deletion list but card not stamped DELETED: {sorted(listed - stamped)}")
     ids = Counter(r["voter_id"] for r in live)
     issues += [f"Duplicate voter ID in final list: {i}" for i, c in ids.items() if c > 1]
     k = Counter(r["sex"] for r in live)
@@ -286,7 +319,7 @@ def write_excel(path, live, deleted, corr, got, expected, issues):
     ws2.append(["Roll Serial No.", "Voter ID", "Name", "Guardian Name", "H.No.", "Gender", "Age", "Relation", "Reason"])
     for r in sorted(deleted, key=lambda r: r["serial"]):
         ws2.append([r["serial"], r["voter_id"], r["name"], r["rel_name"], hn(r["house"]), r["sex"],
-                    int(r["age"]), r["rel_type"], STATUS.get(r["status"], r["status"])])
+                    int(r["age"]), r["rel_type"], delete_reason(r)])
     ws3 = wb.create_sheet("Summary")
     ws3.append(["Check", "Male", "Female", "Other", "Total", "Result"])
     ws3.append(["Extracted (net)", *got, ""])

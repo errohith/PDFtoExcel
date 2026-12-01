@@ -332,11 +332,11 @@ def validate(pdf_path: str, xlsx_path: str, name: str | None = None) -> Validati
         if d:
             extras.remove(r)
             v.extra += 1
-            reason = er.STATUS.get(d["status"], d["status"] or "listed in the deletion list")
+            reason = er.delete_reason(d)
             diffs.append(_diff("Deleted voter included", row=r["row"], serial=d["serial"], page=d["page"],
                                vid=d["voter_id"], name=d["name"], excel="present", pdf=f"Deleted: {reason}",
-                               details=f"Excel row {r['row']} has voter {d['voter_id']} ({d['name']}), who is in the "
-                                       f"PDF's List of Deletions ({_where(d['serial'], d['page'])}, reason: {reason}). "
+                               details=f"Excel row {r['row']} has voter {d['voter_id']} ({d['name']}), who is marked "
+                                       f"deleted in the PDF ({_where(d['serial'], d['page'])}, reason: {reason}). "
                                        f"Deleted voters must not be in the final list.",
                                fix=f"Delete Excel row {r['row']}."))
             continue

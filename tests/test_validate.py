@@ -158,3 +158,21 @@ def test_web_validate(generated, tmp_path, monkeypatch):
     rep = c.get(f"/api/download/{r.json()['job']}/Validation_Report.xlsx")
     assert rep.status_code == 200
     assert "Validate (QA)" in c.get("/").text
+
+
+def test_deleted_stamped_voter_flagged(generated, tmp_path):
+    """Adding a voter whose card is stamped DELETED (serial 171) to the Excel is reported."""
+    src = generated["SP30051"]
+    wb = openpyxl.load_workbook(src)
+    ws = wb.active
+    ws.append([ws.max_row, "NJW0000000", "x", "x", "x", "Male", 30])
+    import pdfplumber
+    import extract_roll as er
+    with pdfplumber.open(_pdf("SP30051")) as pdf:
+        r = next(r for r in er.parse_layout_b(pdf) if r["serial"] == 171 and r["section"] == "Main Roll")
+    ws.cell(ws.max_row, 2).value = r["voter_id"]
+    dst = tmp_path / "SP30051.xlsx"
+    wb.save(dst)
+    v = validate(_pdf("SP30051"), str(dst))
+    assert v.status == "FAIL"
+    assert any(d["type"] == "Deleted voter included" and d["pdf_serial"] == 171 for d in v.diffs)
