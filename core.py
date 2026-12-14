@@ -98,7 +98,7 @@ def write_excel(path, live):
     ws.title = "Voter List"
     ws.append(VOTER_COLS)
     for i, r in enumerate(live, 1):
-        ws.append([i, r["voter_id"], r["name"], r["rel_name"], er.hn(r["house"]), r["sex"], int(r["age"])])
+        ws.append([i, r["voter_id"], r["name"], r["rel_name"], er.hn(r["house"]), r["sex"], er.age_val(r["age"])])
     head_fill = PatternFill("solid", fgColor="1F4E78")
     for c in ws[1]:
         c.font = Font(bold=True, color="FFFFFF")

@@ -172,7 +172,10 @@ def parse_layout_b(pdf):
     for pno, page in enumerate(pdf.pages, 1):
         big = [c for c in page.chars if is_stamp_char(c) and c["text"].strip()]        # DELETED stamp
         clean = page.filter(lambda o: not is_stamp_char(o))
-        words = [w for w in clean.extract_words() if 35 < w["top"] < 800]
+        # Keep everything above the "Age as on ... Electoral Registration Officer" footer (~top 813):
+        # a full last card row on supplement pages ends just past top 800.
+        foot = min([w["top"] for w in clean.extract_words() if w["text"] == "Officer"] + [page.height - 25])
+        words = [w for w in clean.extract_words() if 35 < w["top"] < foot - 3]
         for l in lines_of(words):
             t = " ".join(w["text"] for w in l)
             if "ADDITIONS LIST" in t: markers.append((pno, l[0]["top"], "comp", "Additions"))
@@ -206,11 +209,21 @@ def parse_layout_b(pdf):
                     cur["rel"] += s.split("Name:", 1)[1].split(); continue
                 if ts[0] == "House":
                     cur["state"] = "house"; cur["house"].append(s.split(":", 1)[1].strip() if ":" in s else ""); continue
-                if ts[0].startswith("Age:"):
+                if "Age:" in s and cur["state"] != "age":
+                    # A wrapped house no. ("D.NO.1-147, MAIN / STREET") can land on the Age line,
+                    # and "Sex: .." can sit low enough to form its own line.
                     m = re.search(r"Age:\s*(\d+)", s); cur["age"] = m.group(1) if m else ""
                     m = re.search(r"Sex:\s*(.+)$", s); cur["sex"] = m.group(1).strip() if m else ""
-                    cur["state"] = "done"
+                    extra = re.sub(r"Age:\s*\d*", "", s.split("Sex:")[0]).strip()
+                    if extra: cur["house"].append(extra)
+                    cur["state"] = "done" if cur["sex"] else "age"
                     cur["stamp"] = stamp_text(big, x0, x1, cur["top"] - 2, l[0]["top"] + 12)
+                    continue
+                if cur["state"] == "age":
+                    m = re.search(r"Sex:\s*(.+)$", s)
+                    if m: cur["sex"] = m.group(1).strip()
+                    else: cur["house"].append(s)
+                    cur["state"] = "done" if m else "age"
                     continue
                 if cur["state"] == "name": cur["name"] += ts
                 elif cur["state"] == "rel": cur["rel"] += ts
@@ -230,7 +243,7 @@ def parse_layout_b(pdf):
                         serial=c["serial"], voter_id=c["voter_id"], name=" ".join(c["name"]),
                         rel_type=c["rel_type"], rel_name=" ".join(c["rel"]),
                         house=" ".join(h for h in c["house"] if h), age=c["age"], sex=c["sex"],
-                        complete=c["state"] == "done"))
+                        complete=c["state"] == "done" and bool(c["age"] and c["sex"])))
     return out
 
 
@@ -303,6 +316,12 @@ def build(recs, expected_net):
     return live, list(deleted.values()), corr, got, issues
 
 
+def age_val(a):
+    """Age as a number for Excel; a missing/garbled age stays as text (already flagged in issues)."""
+    a = str(a or "").strip()
+    return int(a) if a.isdigit() else a
+
+
 def hn(h):
     return int(h) if h.isdigit() and not h.startswith("0") else h
 
@@ -314,12 +333,12 @@ def write_excel(path, live, deleted, corr, got, expected, issues):
                "Relation", "Roll Serial No.", "Section", "Source"])
     for i, r in enumerate(live, 1):
         ws.append([i, r["voter_id"], r["name"], r["rel_name"], hn(r["house"]), r["sex"],
-                   int(r["age"]), r["rel_type"], r["serial"], r.get("part_section", ""), r["source"]])
+                   age_val(r["age"]), r["rel_type"], r["serial"], r.get("part_section", ""), r["source"]])
     ws2 = wb.create_sheet("Deleted Voters")
     ws2.append(["Roll Serial No.", "Voter ID", "Name", "Guardian Name", "H.No.", "Gender", "Age", "Relation", "Reason"])
     for r in sorted(deleted, key=lambda r: r["serial"]):
         ws2.append([r["serial"], r["voter_id"], r["name"], r["rel_name"], hn(r["house"]), r["sex"],
-                    int(r["age"]), r["rel_type"], delete_reason(r)])
+                    age_val(r["age"]), r["rel_type"], delete_reason(r)])
     ws3 = wb.create_sheet("Summary")
     ws3.append(["Check", "Male", "Female", "Other", "Total", "Result"])
     ws3.append(["Extracted (net)", *got, ""])
